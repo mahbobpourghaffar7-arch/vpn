@@ -1,0 +1,128 @@
+name: Build Prism Windows Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-installer:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11 (64-bit)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: 'x64'
+
+      - name: Locate Project & Extract Zip if Needed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $projectDir = $null
+
+          if (Test-Path "prism_app.py") {
+            $projectDir = (Get-Location).Path
+          } else {
+            $found = Get-ChildItem -Recurse -Depth 3 -Filter "prism_app.py" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) {
+              $projectDir = $found.DirectoryName
+            } else {
+              $zip = Get-ChildItem -Depth 2 -Filter "*.zip" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match "prism.*win" } | Select-Object -First 1
+              if (-not $zip) {
+                $zip = Get-ChildItem -Depth 2 -Filter "*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
+              }
+              if ($zip) {
+                Write-Host "Extracting archive: $($zip.FullName)"
+                $dest = Join-Path (Get-Location).Path "build_src"
+                if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+                Expand-Archive -Path $zip.FullName -DestinationPath $dest -Force
+                $foundZip = Get-ChildItem -Path $dest -Recurse -Depth 3 -Filter "prism_app.py" | Select-Object -First 1
+                if ($foundZip) { $projectDir = $foundZip.DirectoryName }
+              }
+            }
+          }
+
+          if (-not $projectDir) {
+            Write-Host "ERROR: Could not find prism_app.py or a project zip!"
+            Get-ChildItem -Recurse -Depth 2 | Select-Object -ExpandProperty FullName
+            exit 1
+          }
+
+          Write-Host "Using project directory: $projectDir"
+          "PROJECT_DIR=$projectDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build App Bundle with PyInstaller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location $env:PROJECT_DIR
+          python -m pip install --upgrade pip pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $icoArg = @()
+          if (Test-Path "assets\prism.ico") { $icoArg = @("--icon", "assets\prism.ico") }
+
+          python -m PyInstaller --noconfirm --clean --onedir --windowed `
+            --name Prism-Download-Manager `
+            --add-data "assets;assets" `
+            --hidden-import engine `
+            @icoArg `
+            prism_app.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ensure Inno Setup 6 & Build Setup EXE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location $env:PROJECT_DIR
+
+          function Find-Iscc {
+            $candidates = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )
+            foreach ($c in $candidates) {
+              if (Test-Path $c) { return $c }
+            }
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            return $null
+          }
+
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = Find-Iscc
+          }
+
+          if (-not $iscc) {
+            Write-Error "ISCC.exe (Inno Setup 6) could not be found."
+            exit 1
+          }
+
+          Write-Host "Compiling installer using: $iscc"
+          & $iscc "prism_installer.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupExe = Join-Path $env:PROJECT_DIR "installer_out\Prism-Download-Manager-Setup.exe"
+          if (-not (Test-Path $setupExe)) {
+            Write-Error "Setup executable was not generated: $setupExe"
+            exit 1
+          }
+
+          $finalExe = Join-Path $env:GITHUB_WORKSPACE "Prism-Download-Manager-Setup.exe"
+          Copy-Item -Path $setupExe -Destination $finalExe -Force
+          Get-Item $finalExe | Select-Object Name, Length
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Prism-Download-Manager-Windows-Setup
+          path: Prism-Download-Manager-Setup.exe
